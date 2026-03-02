@@ -10,19 +10,16 @@ import os
 import json
 import sv_ttk
 
-# --- Self-Elevation Check ---
-def is_admin():
-    try:
-        return ctypes.windll.shell32.IsUserAnAdmin()
-    except:
-        return False
+# --- Path Resolution (Critical for Portability) ---
+# This ensures the script finds usbip.exe in its own folder, 
+# even if launched from a Desktop shortcut.
+if getattr(sys, 'frozen', False):
+    base_dir = os.path.dirname(sys.executable)
+else:
+    base_dir = os.path.abspath(os.path.dirname(__file__))
 
-if not is_admin():
-    ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, " ".join(sys.argv), None, 1)
-    sys.exit()
-
-USBIP_CMD = "usbip.exe"
-HISTORY_FILE = "usbip_history.json"
+USBIP_CMD = os.path.join(base_dir, "usbip.exe")
+HISTORY_FILE = os.path.join(base_dir, "usbip_history.json")
 
 # --- History Management ---
 def load_ip_history():
@@ -37,22 +34,20 @@ def load_ip_history():
 def save_ip_history(ip):
     history = load_ip_history()
     if ip in history:
-        history.remove(ip)  # Remove it if it exists so we can bump it to the top
-    history.insert(0, ip)   # Put the newest IP at index 0
-    history = history[:10]  # Keep only the last 10 entries to keep it clean
-    
+        history.remove(ip)
+    history.insert(0, ip)
+    history = history[:10]
     try:
         with open(HISTORY_FILE, "w") as f:
             json.dump(history, f)
     except Exception as e:
         print(f"Could not save history: {e}")
-        
     return history
 
 # --- Bulletproof Command Runner ---
 def run_cmd(args, timeout_secs=3):
     if not os.path.exists(USBIP_CMD):
-        return f"ERROR: {USBIP_CMD} not found in this directory."
+        return f"ERROR: usbip.exe not found at:\n{USBIP_CMD}"
         
     try:
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as temp_out:
@@ -62,7 +57,6 @@ def run_cmd(args, timeout_secs=3):
                 stderr=temp_out,
                 creationflags=subprocess.CREATE_NO_WINDOW
             )
-            
             try:
                 process.wait(timeout=timeout_secs)
             except subprocess.TimeoutExpired:
@@ -80,7 +74,6 @@ def scan_devices():
         messagebox.showwarning("Input Needed", "Please enter a Server IP Address.")
         return
     
-    # Save to history and update the dropdown list natively
     new_history = save_ip_history(ip)
     ip_entry['values'] = new_history
     
@@ -89,7 +82,6 @@ def scan_devices():
     
     def _scan():
         output = run_cmd(["list", "-r", ip], timeout_secs=5)
-        
         app.after(0, lambda: scan_btn.config(state=tk.NORMAL, text="Scan Devices"))
         
         if "ERROR:" in output:
@@ -132,7 +124,6 @@ def attach_device():
     busid = item.split(" | ")[0].strip()
     ip = ip_entry.get().strip()
     
-    # Also save to history on attach, just in case they skipped scanning
     new_history = save_ip_history(ip)
     ip_entry['values'] = new_history
     
@@ -155,7 +146,6 @@ def refresh_ports():
                 if "Port in Use" not in desc:
                     app.after(0, lambda p=current_port, d=desc: local_list.insert(tk.END, f"Port {p} | {d}"))
                     current_port = ""
-                    
         app.after(0, lambda: refresh_btn.config(state=tk.NORMAL))
                     
     threading.Thread(target=_refresh, daemon=True).start()
@@ -179,36 +169,31 @@ app.resizable(False, False)
 
 sv_ttk.set_theme("dark") 
 
-# Main Container
 main_frame = ttk.Frame(app, padding=20)
 main_frame.pack(fill=tk.BOTH, expand=True)
 
-# 1. Top Bar: Connection Details
 conn_frame = ttk.LabelFrame(main_frame, text="Server Connection", padding=15)
 conn_frame.pack(fill=tk.X, pady=(0, 20))
 
 ttk.Label(conn_frame, text="IP Address:", font=("Segoe UI Variable", 10)).pack(side=tk.LEFT, padx=(0, 10))
 
-# --- The New Combobox ---
 saved_ips = load_ip_history()
 ip_entry = ttk.Combobox(conn_frame, width=28, values=saved_ips)
 if saved_ips:
-    ip_entry.set(saved_ips[0]) # Auto-fill the most recent IP
+    ip_entry.set(saved_ips[0])
 else:
-    ip_entry.set("192.168.1.1") # Fallback if history is empty
+    ip_entry.set("192.168.1.1")
 ip_entry.pack(side=tk.LEFT, padx=(0, 20))
 ip_entry.focus_set()
 
 scan_btn = ttk.Button(conn_frame, text="Scan Devices", command=scan_devices, width=20)
 scan_btn.pack(side=tk.LEFT)
 
-# 2. Main Content
 content_frame = ttk.Frame(main_frame)
 content_frame.pack(fill=tk.BOTH, expand=True)
 content_frame.columnconfigure(0, weight=1)
 content_frame.columnconfigure(1, weight=1)
 
-# Left Column: Remote Devices
 remote_frame = ttk.LabelFrame(content_frame, text="Available Remote Devices", padding=15)
 remote_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
@@ -225,7 +210,6 @@ remote_list = tk.Listbox(remote_list_frame, yscrollcommand=remote_scroll.set, fo
 remote_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 remote_scroll.config(command=remote_list.yview)
 
-# Right Column: Local Ports
 local_frame = ttk.LabelFrame(content_frame, text="Currently Attached Ports", padding=15)
 local_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
 
