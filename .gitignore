@@ -1,0 +1,15 @@
+# User Data
+usbip_history.json
+
+# PyInstaller / Build
+build/
+dist/
+*.spec
+__pycache__/
+
+# Compiled Binary (Optional: remove if you want to track the exe)
+usbip-gui.exe
+
+# OS generated
+.DS_Store
+Thumbs.db
