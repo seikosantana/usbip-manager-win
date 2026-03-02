@@ -5,9 +5,12 @@ import re
 import threading
 import ctypes
 import sys
+import tempfile
+import os
+import json
+import sv_ttk
 
 # --- Self-Elevation Check ---
-# This forces the standard Windows UAC prompt if not running as Admin
 def is_admin():
     try:
         return ctypes.windll.shell32.IsUserAnAdmin()
@@ -15,82 +18,108 @@ def is_admin():
         return False
 
 if not is_admin():
-    # Relaunch the script/exe with admin rights
     ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, " ".join(sys.argv), None, 1)
     sys.exit()
 
 USBIP_CMD = "usbip.exe"
+HISTORY_FILE = "usbip_history.json"
 
-def run_cmd(args, timeout_secs=None):
+# --- History Management ---
+def load_ip_history():
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r") as f:
+                return json.load(f)
+        except:
+            return []
+    return []
+
+def save_ip_history(ip):
+    history = load_ip_history()
+    if ip in history:
+        history.remove(ip)  # Remove it if it exists so we can bump it to the top
+    history.insert(0, ip)   # Put the newest IP at index 0
+    history = history[:10]  # Keep only the last 10 entries to keep it clean
+    
     try:
-        result = subprocess.run(
-            [USBIP_CMD] + args, 
-            capture_output=True, 
-            text=True, 
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=timeout_secs
-        )
-        return result.stdout + result.stderr
-    except FileNotFoundError:
-        messagebox.showerror("Error", f"{USBIP_CMD} not found. Make sure it is in the same folder.")
-        return ""
-    except subprocess.TimeoutExpired:
-        return "TIMEOUT"
+        with open(HISTORY_FILE, "w") as f:
+            json.dump(history, f)
+    except Exception as e:
+        print(f"Could not save history: {e}")
+        
+    return history
 
+# --- Bulletproof Command Runner ---
+def run_cmd(args, timeout_secs=3):
+    if not os.path.exists(USBIP_CMD):
+        return f"ERROR: {USBIP_CMD} not found in this directory."
+        
+    try:
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as temp_out:
+            process = subprocess.Popen(
+                [USBIP_CMD] + args,
+                stdout=temp_out,
+                stderr=temp_out,
+                creationflags=subprocess.CREATE_NO_WINDOW
+            )
+            
+            try:
+                process.wait(timeout=timeout_secs)
+            except subprocess.TimeoutExpired:
+                process.kill() 
+            
+            temp_out.seek(0)
+            return temp_out.read()
+    except Exception as e:
+        return f"ERROR: {e}"
+
+# --- Logic Functions ---
 def scan_devices():
     ip = ip_entry.get().strip()
     if not ip:
         messagebox.showwarning("Input Needed", "Please enter a Server IP Address.")
         return
     
-    remote_list.delete(0, tk.END)
-    output = run_cmd(["list", "-r", ip], timeout_secs=5)
+    # Save to history and update the dropdown list natively
+    new_history = save_ip_history(ip)
+    ip_entry['values'] = new_history
     
-    if output == "TIMEOUT":
-        messagebox.showwarning("Timeout", "Could not reach the server.")
-        return
+    remote_list.delete(0, tk.END)
+    scan_btn.config(state=tk.DISABLED, text="Scanning...")
+    
+    def _scan():
+        output = run_cmd(["list", "-r", ip], timeout_secs=5)
+        
+        app.after(0, lambda: scan_btn.config(state=tk.NORMAL, text="Scan Devices"))
+        
+        if "ERROR:" in output:
+            app.after(0, lambda: messagebox.showerror("Scan Error", output))
+            return
+            
+        found = False
+        for line in output.splitlines():
+            match = re.search(r'^\s+([a-zA-Z0-9.-]+):\s+(.*)', line)
+            if match:
+                found = True
+                app.after(0, lambda m=match: remote_list.insert(tk.END, f"{m.group(1)} | {m.group(2)}"))
+        
+        if not found and output.strip():
+            app.after(0, lambda: messagebox.showinfo("Scan Result", "No devices found or connection refused."))
 
-    for line in output.splitlines():
-        match = re.search(r'^\s+([a-zA-Z0-9.-]+):\s+(.*)', line)
-        if match:
-            remote_list.insert(tk.END, f"{match.group(1)} | {match.group(2)}")
+    threading.Thread(target=_scan, daemon=True).start()
 
 def attach_device_thread(ip, busid):
-    output = ""
-    try:
-        # We capture output just like the list and port commands
-        result = subprocess.run(
-            [USBIP_CMD, "attach", "-r", ip, "-b", busid], 
-            capture_output=True, 
-            text=True, 
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=2 
-        )
-        output = result.stdout + result.stderr
-        
-    except subprocess.TimeoutExpired as e:
-        # If the driver holds the pipe and causes a timeout, we grab the text it left behind!
-        out_str = e.stdout.decode('utf-8', errors='ignore') if isinstance(e.stdout, bytes) else (e.stdout or "")
-        err_str = e.stderr.decode('utf-8', errors='ignore') if isinstance(e.stderr, bytes) else (e.stderr or "")
-        output = out_str + err_str
-        
-    except Exception as e:
-        app.after(0, lambda err=e: messagebox.showerror("Error", f"Execution failed: {err}"))
-        app.after(0, finish_attach)
-        return
+    output = run_cmd(["attach", "-r", ip, "-b", busid], timeout_secs=3)
+    app.after(0, lambda: finish_attach(output))
 
-    # Now we parse the actual output string, just like you suggested
+def finish_attach(output):
     if "succesfully attached" in output.lower():
-        # It worked! Silently proceed to refresh the UI.
-        pass
-    else:
-        # If it failed, pop up a box showing exactly what usbip.exe complained about
-        app.after(0, lambda msg=output: messagebox.showerror("Attach Message", f"Result:\n{msg.strip()}"))
-
-    # Safely tell the GUI thread to wrap things up
-    app.after(0, finish_attach)
-
-def finish_attach():
+        pass 
+    elif "ERROR:" in output:
+        messagebox.showerror("Execution Error", output)
+    elif output.strip():
+        messagebox.showinfo("Attach Result", output.strip())
+        
     refresh_ports()
     attach_btn.config(text="Attach Selected", state=tk.NORMAL)
 
@@ -103,26 +132,33 @@ def attach_device():
     busid = item.split(" | ")[0].strip()
     ip = ip_entry.get().strip()
     
+    # Also save to history on attach, just in case they skipped scanning
+    new_history = save_ip_history(ip)
+    ip_entry['values'] = new_history
+    
     attach_btn.config(text="Attaching...", state=tk.DISABLED)
     threading.Thread(target=attach_device_thread, args=(ip, busid), daemon=True).start()
 
 def refresh_ports():
     local_list.delete(0, tk.END)
-    output = run_cmd(["port"], timeout_secs=5)
+    refresh_btn.config(state=tk.DISABLED)
     
-    if output == "TIMEOUT":
-        return
-
-    current_port = ""
-    for line in output.splitlines():
-        port_match = re.search(r'^Port (\d+):', line)
-        if port_match:
-            current_port = port_match.group(1)
-        elif current_port and line.strip():
-            desc = line.strip()
-            if "Port in Use" not in desc:
-                local_list.insert(tk.END, f"Port {current_port} | {desc}")
-                current_port = ""
+    def _refresh():
+        output = run_cmd(["port"], timeout_secs=3)
+        current_port = ""
+        for line in output.splitlines():
+            port_match = re.search(r'^Port (\d+):', line)
+            if port_match:
+                current_port = port_match.group(1)
+            elif current_port and line.strip():
+                desc = line.strip()
+                if "Port in Use" not in desc:
+                    app.after(0, lambda p=current_port, d=desc: local_list.insert(tk.END, f"Port {p} | {d}"))
+                    current_port = ""
+                    
+        app.after(0, lambda: refresh_btn.config(state=tk.NORMAL))
+                    
+    threading.Thread(target=_refresh, daemon=True).start()
 
 def detach_device():
     selection = local_list.curselection()
@@ -132,42 +168,85 @@ def detach_device():
     item = local_list.get(selection[0])
     port = item.split(" | ")[0].replace("Port", "").strip()
     
-    run_cmd(["detach", "-p", port], timeout_secs=5)
+    run_cmd(["detach", "-p", port], timeout_secs=3)
     refresh_ports()
 
 # --- GUI Setup ---
 app = tk.Tk()
 app.title("USB/IP Manager")
-app.geometry("420x460")
+app.geometry("700x450")
 app.resizable(False, False)
 
-# Apply Windows native visual styles
-style = ttk.Style(app)
-if "vista" in style.theme_names():
-    style.theme_use("vista")
+sv_ttk.set_theme("dark") 
 
-ttk.Label(app, text="Server IP Address:").pack(pady=(15, 0))
-ip_entry = ttk.Entry(app, width=25, justify="center")
-ip_entry.pack(pady=5)
-ip_entry.focus_set() # Puts the blinking cursor here immediately
+# Main Container
+main_frame = ttk.Frame(app, padding=20)
+main_frame.pack(fill=tk.BOTH, expand=True)
 
-ttk.Button(app, text="Scan Remote USBs", command=scan_devices, width=25).pack(pady=5)
+# 1. Top Bar: Connection Details
+conn_frame = ttk.LabelFrame(main_frame, text="Server Connection", padding=15)
+conn_frame.pack(fill=tk.X, pady=(0, 20))
 
-ttk.Label(app, text="Available Devices:").pack(pady=(10, 0))
-remote_list = tk.Listbox(app, width=60, height=5)
-remote_list.pack()
+ttk.Label(conn_frame, text="IP Address:", font=("Segoe UI Variable", 10)).pack(side=tk.LEFT, padx=(0, 10))
 
-attach_btn = ttk.Button(app, text="Attach Selected", command=attach_device, width=25)
-attach_btn.pack(pady=5)
+# --- The New Combobox ---
+saved_ips = load_ip_history()
+ip_entry = ttk.Combobox(conn_frame, width=28, values=saved_ips)
+if saved_ips:
+    ip_entry.set(saved_ips[0]) # Auto-fill the most recent IP
+else:
+    ip_entry.set("192.168.1.1") # Fallback if history is empty
+ip_entry.pack(side=tk.LEFT, padx=(0, 20))
+ip_entry.focus_set()
 
-ttk.Label(app, text="Currently Attached Ports:").pack(pady=(10, 0))
-local_list = tk.Listbox(app, width=60, height=5)
-local_list.pack()
+scan_btn = ttk.Button(conn_frame, text="Scan Devices", command=scan_devices, width=20)
+scan_btn.pack(side=tk.LEFT)
 
-frame = ttk.Frame(app)
-frame.pack(pady=10)
-ttk.Button(frame, text="Refresh Ports", command=refresh_ports, width=15).grid(row=0, column=0, padx=5)
-ttk.Button(frame, text="Detach Selected", command=detach_device, width=15).grid(row=0, column=1, padx=5)
+# 2. Main Content
+content_frame = ttk.Frame(main_frame)
+content_frame.pack(fill=tk.BOTH, expand=True)
+content_frame.columnconfigure(0, weight=1)
+content_frame.columnconfigure(1, weight=1)
+
+# Left Column: Remote Devices
+remote_frame = ttk.LabelFrame(content_frame, text="Available Remote Devices", padding=15)
+remote_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+attach_btn = ttk.Button(remote_frame, text="Attach Selected", command=attach_device, style="Accent.TButton")
+attach_btn.pack(side=tk.BOTTOM, fill=tk.X, pady=(15, 0))
+
+remote_list_frame = ttk.Frame(remote_frame)
+remote_list_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+remote_scroll = ttk.Scrollbar(remote_list_frame)
+remote_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+remote_list = tk.Listbox(remote_list_frame, yscrollcommand=remote_scroll.set, font=("Segoe UI", 9), 
+                         activestyle="none", highlightthickness=0, bd=0, bg="#202020", fg="#ffffff")
+remote_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+remote_scroll.config(command=remote_list.yview)
+
+# Right Column: Local Ports
+local_frame = ttk.LabelFrame(content_frame, text="Currently Attached Ports", padding=15)
+local_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+
+btn_frame = ttk.Frame(local_frame)
+btn_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(15, 0))
+btn_frame.columnconfigure(0, weight=1)
+btn_frame.columnconfigure(1, weight=1)
+
+refresh_btn = ttk.Button(btn_frame, text="Refresh", command=refresh_ports)
+refresh_btn.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+ttk.Button(btn_frame, text="Detach", command=detach_device).grid(row=0, column=1, sticky="ew", padx=(5, 0))
+
+local_list_frame = ttk.Frame(local_frame)
+local_list_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+local_scroll = ttk.Scrollbar(local_list_frame)
+local_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+local_list = tk.Listbox(local_list_frame, yscrollcommand=local_scroll.set, font=("Segoe UI", 9), 
+                        activestyle="none", highlightthickness=0, bd=0, bg="#202020", fg="#ffffff")
+local_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+local_scroll.config(command=local_list.yview)
 
 refresh_ports()
 app.mainloop()
